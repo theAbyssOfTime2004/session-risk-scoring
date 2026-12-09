@@ -54,12 +54,16 @@ def _cv(kind: str, seed: int):
 
 
 def cross_validate(X, y, groups, *, model="logreg", numeric=None, categorical=None,
-                   split="group") -> dict:
+                   split="group", make=None) -> dict:
+    """`make`, if given, is a zero-argument factory returning any estimator with
+    fit/predict_proba; it replaces build_pipeline so the notebook can compare
+    other models and preprocessing on exactly the same folds."""
     fold_ap, pooled_ap, pooled_auc, oofs = [], [], [], []
     for seed in SEEDS:
         oof = np.zeros(len(y))
         for tr, va in _cv(split, seed).split(X, y, groups):
-            pipe = build_pipeline(model, numeric, categorical).fit(X.iloc[tr], y[tr])
+            est = make() if make is not None else build_pipeline(model, numeric, categorical)
+            pipe = est.fit(X.iloc[tr], y[tr])
             oof[va] = pipe.predict_proba(X.iloc[va])[:, 1]
             if y[va].sum() > 0:
                 fold_ap.append(average_precision_score(y[va], oof[va]))
