@@ -1,0 +1,14 @@
+{
+  "model": "CHOSEN: logreg, engineered features",
+  "evaluation": "GroupKFold(k=5, shuffled) by account_id, seeds [0, 1, 2, 3, 4]",
+  "pr_auc": 0.9024535627701648,
+  "roc_auc": 0.9857901424249548,
+  "base_rate": 0.0420353982300885,
+  "threshold": 0.424780220493186,
+  "precision": 0.8528,
+  "recall": 0.8250773993808049,
+  "f1": 0.8387096774193549,
+  "alert_rate": 0.04066892243623113,
+  "recall_at_top5pct": 0.891640866873065,
+  "precision_at_top5pct": 0.7490247074122237
+}
