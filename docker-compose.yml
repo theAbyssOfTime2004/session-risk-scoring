@@ -1,0 +1,65 @@
+# Session risk scoring pipeline: Redis Streams broker, a replay producer and a
+# scorer (scalable: `docker compose up --scale scorer=3`).
+#
+# Every setting below has a default and can be overridden from the shell or a
+# .env file, e.g. `REPLAY_RATE=0 make run`. Redis is not published on a host
+# port, so nothing here can clash with services already on your machine.
+
+x-app: &app
+  build: .
+  image: session-risk:latest
+  # Write output files as the invoking user, not root (the Makefile sets these).
+  user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+  environment: &app-env
+    REDIS_URL: redis://redis:6379/0
+    STREAM_KEY: ${STREAM_KEY:-sessions}
+    DEAD_LETTER_KEY: ${DEAD_LETTER_KEY:-sessions:dead}
+    CONSUMER_GROUP: ${CONSUMER_GROUP:-scorers}
+    MODEL_PATH: ${MODEL_PATH:-/app/models/model.joblib}
+    OUTPUT_DIR: /app/output
+    INPUT_PATH: /app/data/stream_sessions.csv
+  volumes:
+    - ./output:/app/output
+    - ./models:/app/models:ro
+  depends_on:
+    redis:
+      condition: service_healthy
+
+services:
+  redis:
+    image: redis:7.4.12-alpine
+    # Append-only file: the stream, consumer-group offsets and pending
+    # messages survive a broker restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  scorer:
+    <<: *app
+    command: ["python", "-m", "sessionrisk.scorer"]
+    environment:
+      <<: *app-env
+      BATCH_SIZE: ${BATCH_SIZE:-64}
+      LOG_EVERY_S: ${LOG_EVERY_S:-5}
+      CLAIM_IDLE_MS: ${CLAIM_IDLE_MS:-30000}
+    # Restart on crash. A model that cannot be loaded exits with code 2; it is
+    # retried a few times (in case the artifact was still being written) and
+    # then left stopped, with the messages still queued in Redis.
+    restart: on-failure:3
+    stop_grace_period: 10s
+
+  producer:
+    <<: *app
+    command: ["python", "-m", "sessionrisk.replay"]
+    environment:
+      <<: *app-env
+      REPLAY_RATE: ${REPLAY_RATE:-200}
+    restart: "no"
+
+volumes:
+  redis-data:
