@@ -19,7 +19,7 @@ with Redis `7.4.12`, and every Python package is pinned in `requirements.txt`.
 The trained model is committed in `models/`, so nothing is retrained.
 
 ```bash
-git clone https://github.com/<user>/<repo>.git session-risk && cd session-risk
+git clone https://github.com/theAbyssOfTime2004/session-risk-scoring.git && cd session-risk-scoring
 make run
 ```
 
