@@ -60,7 +60,7 @@ import redis
 
 from .config import Config
 from .history import AccountState, epoch_seconds
-from .model import load_artifact, records_to_frame, score_frame
+from .model import load_artifact, records_to_frame, score_frame, top_reasons
 
 log = logging.getLogger("scorer")
 
@@ -153,17 +153,28 @@ def _score(artifact: dict, items: list[tuple[str, dict, dict]], states: dict) ->
     timestamps = [epoch_seconds(rec.get("event_ts")) for _, _, rec in items]
     res = score_frame(artifact, frame, accounts, timestamps, states)
     degraded = frame[list(CRITICAL_FEATURES)].isna().any(axis=1).to_numpy()
+    decisions = []
+    for i in range(len(items)):
+        if res["tier1"][i]:
+            decisions.append(("alert", "risk"))
+        elif degraded[i]:
+            decisions.append(("review", "unreliable_input"))
+        elif res["tier2"][i]:
+            decisions.append(("review", "unusual_for_account"))
+        else:
+            decisions.append(("pass", ""))
+    # Why: the features that pushed up the score of the tier that decided.
+    explained = {}
+    for tier, reason in (("tier1", "risk"), ("tier2", "unusual_for_account")):
+        rows = [i for i, (_, r) in enumerate(decisions) if r == reason]
+        explained.update(zip(rows, top_reasons(artifact, tier, res["features"].iloc[rows])))
     now_ms = time.time() * 1000
     results = []
     for i, (stream_id, fields, rec) in enumerate(items):
-        if res["tier1"][i]:
-            decision, reason = "alert", "risk"
-        elif degraded[i]:
-            decision, reason = "review", "unreliable_input"
-        elif res["tier2"][i]:
-            decision, reason = "review", "unusual_for_account"
-        else:
-            decision, reason = "pass", ""
+        decision, reason = decisions[i]
+        why = explained.get(i, [])
+        if reason == "unreliable_input":
+            why = [f"unreadable input: {issue}" for issue in issues[i]]
         sent = fields.get("sent_at_ms")
         try:
             latency = round(now_ms - float(sent), 1)
@@ -178,6 +189,7 @@ def _score(artifact: dict, items: list[tuple[str, dict, dict]], states: dict) ->
             "decision": decision,
             "reason": reason,
             "review_score": round(float(res["review_score"][i]), 6),
+            "top_reasons": why,
             "account_prior_sessions": int(round(np.expm1(res["history_n"][i]))),
             "account_prior_mean_score": None if np.isnan(prior) else round(float(prior), 4),
             "issues": issues[i],

@@ -104,3 +104,28 @@ def test_cold_start_and_missing_account(artifact):
     assert row["account_prior_mean_score"] is None
     assert row["reason"] != "unusual_for_account"     # a first session is never routed to tier 2
     assert res.states == {}                           # nothing to remember without an account
+
+
+def test_contributions_add_up_to_the_score(artifact):
+    """Explanations are exact: contributions + intercept + coef.center = log-odds."""
+    from sessionrisk.model import contributions
+    rec = _stream(300)
+    frame, _ = records_to_frame(rec)
+    res = score_frame(artifact, frame, [r["account_id"] for r in rec],
+                      [epoch_seconds(r["event_ts"]) for r in rec], {})
+    for tier in ("tier1", "tier2"):
+        C, _, _ = contributions(artifact, tier, res["features"])
+        clf = artifact[tier].named_steps["clf"]
+        logit = C.sum(axis=1) + clf.intercept_[0] + clf.coef_[0] @ artifact["explain_center"][tier]
+        np.testing.assert_allclose(logit, artifact[tier].decision_function(res["features"]), atol=1e-9)
+
+
+def test_flagged_sessions_say_why(artifact):
+    rows, _ = _run(artifact, _messages(_stream()), 64)
+    for r in rows.values():
+        if r["decision"] == "pass":
+            assert r["top_reasons"] == []
+        else:
+            assert 1 <= len(r["top_reasons"]) <= 3 and all(isinstance(t, str) for t in r["top_reasons"])
+    tier2 = [r for r in rows.values() if r["reason"] == "unusual_for_account"]
+    assert tier2 and any("this account's usual" in t for r in tier2 for t in r["top_reasons"])

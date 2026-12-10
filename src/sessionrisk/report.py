@@ -25,7 +25,7 @@ import numpy as np
 from .config import Config
 
 CSV_COLUMNS = ["session_id", "account_id", "event_ts", "risk_score", "decision", "reason",
-               "review_score", "account_prior_sessions", "account_prior_mean_score", "issues",
+               "top_reasons", "review_score", "account_prior_sessions", "account_prior_mean_score", "issues",
                "latency_ms", "scored_at"]
 
 
@@ -85,7 +85,8 @@ def main() -> int:
         w = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore")
         w.writeheader()
         for r in sorted(scored.values(), key=lambda r: (r.get("event_ts") or "", r["session_id"])):
-            w.writerow({**r, "issues": ";".join(r.get("issues") or [])})
+            w.writerow({**r, "issues": ";".join(r.get("issues") or []),
+                        "top_reasons": " | ".join(r.get("top_reasons") or [])})
 
     decisions = Counter(r["decision"] for r in scored.values())
     lat = np.array([r["latency_ms"] for r in scored.values() if r.get("latency_ms") is not None])
@@ -109,6 +110,8 @@ def main() -> int:
         print("\nhighest-risk sessions:")
         for r in sorted(flagged, key=lambda r: -r["risk_score"])[:5]:
             print(f"  {r['session_id']}  score={r['risk_score']:.3f}  {r['decision']}")
+            for why in r.get("top_reasons") or []:
+                print(f"      - {why}")
         reviews = [r for r in flagged if r.get("reason") == "unreliable_input"]
         if reviews:
             print("\nsent to review (score unreliable, key field missing):")
@@ -119,6 +122,8 @@ def main() -> int:
         for r in sorted(unusual, key=lambda r: -r["review_score"])[:5]:
             print(f"  {r['session_id']}  {r['account_id']}  review_score={r['review_score']:.3f}  "
                   f"risk_score={r['risk_score']:.3f}  prior_sessions={r['account_prior_sessions']}")
+            for why in r.get("top_reasons") or []:
+                print(f"      - {why}")
     for d in dead.values():
         print(f"\ndead-letter {d['stream_id']}: {d['error']}")
     return 0

@@ -38,8 +38,8 @@ from sklearn.model_selection import GroupKFold, StratifiedKFold
 from .features import CATEGORICAL_COLUMNS, NUMERIC_COLUMNS, to_float
 from .history import add_history_columns, epoch_seconds, fit_scale_floor, prior_score_means
 from .model import (CATEGORICAL_FEATURES, MODEL_NUMERIC, NUMERIC_FEATURES, REVIEW_BUDGET,
-                    ROUTE_THRESHOLD, build_pipeline, mostly_normal_accounts, records_to_frame,
-                    save_artifact)
+                    ROUTE_THRESHOLD, build_pipeline, explain_center, mostly_normal_accounts,
+                    records_to_frame, save_artifact)
 
 ROOT = Path(__file__).resolve().parents[2]
 SEEDS = (0, 1, 2, 3, 4)
@@ -328,7 +328,8 @@ def main() -> None:
         "two_tier_mean_per_seed": {k: float(v) for k, v in m.items()},
         "isolated_positives": ev["isolated_total"],
     }
-    save_artifact(args.out, tier1, tier2, thresholds, floor, metrics)
+    centers = {"tier1": explain_center(tier1, Xh), "tier2": explain_center(tier2, Xh[normal])}
+    save_artifact(args.out, tier1, tier2, thresholds, floor, centers, metrics)
     (args.out.with_suffix(".metrics.json")).write_text(json.dumps(metrics, indent=2) + "\n")
     print(f"saved model to {args.out.relative_to(ROOT)}")
 

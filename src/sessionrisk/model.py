@@ -37,7 +37,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from .features import extract_features, feature_names
 from .history import HISTORY_BASE, HISTORY_FEATURES, AccountState
 
-ARTIFACT_VERSION = 2
+ARTIFACT_VERSION = 3
 
 # Tier 2 routing and budget (notebook section 10).
 ROUTE_THRESHOLD = 0.2    # account's mean tier-1 score so far must be below this
@@ -153,11 +153,99 @@ def score_frame(artifact: dict, frame: pd.DataFrame, accounts, timestamps, state
     routed = ~tier1 & (prior < t["route"])         # NaN (first session) is never routed
     tier2 = routed & (s2 >= t["tier2"])
     return {"risk_score": s1, "review_score": s2, "prior_mean": prior, "tier1": tier1,
-            "tier2": tier2, "history_n": X["hist_n_prev"].to_numpy(), "states": work}
+            "tier2": tier2, "history_n": X["hist_n_prev"].to_numpy(), "states": work,
+            "features": X}
+
+
+# --- Explanations -------------------------------------------------------------
+# A logistic regression's log-odds is a sum of (coefficient x transformed value),
+# so each feature's contribution is exact, not an approximation. Contributions
+# are measured against the average training session (`explain_center`), so a
+# feature that sits at its usual value contributes about zero.
+
+def explain_center(pipeline: Pipeline, X: pd.DataFrame) -> np.ndarray:
+    """Mean transformed training row: the reference point for contributions."""
+    return np.asarray(pipeline.named_steps["pre"].transform(X)).mean(axis=0)
+
+
+def contributions(artifact: dict, tier: str, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """(contributions to the log-odds, transformed values, column names) for each row.
+
+    contributions.sum(axis=1) + intercept + coef . center == decision_function."""
+    pipe = artifact[tier]
+    Z = np.asarray(pipe.named_steps["pre"].transform(X))
+    coef = pipe.named_steps["clf"].coef_[0]
+    return (Z - artifact["explain_center"][tier]) * coef, Z, pipe.named_steps["pre"].get_feature_names_out()
+
+
+def _fmt(v) -> str:
+    return "missing" if pd.isna(v) else f"{v:.3g}"
+
+
+def describe(name: str, z: float, row: pd.Series) -> str:
+    """Plain-English text for one transformed column of one session."""
+    kind, col = name.split("__", 1)
+    if kind == "cat":
+        for c in CATEGORICAL_FEATURES:
+            if col.startswith(c + "_"):
+                return f"{c} = {col[len(c) + 1:]}"
+        return col
+    if col.startswith("missingindicator_"):
+        base = col[len("missingindicator_"):]
+        if base.startswith(("dev_", "ctx_")):
+            return "fewer than 5 earlier sessions on this account"
+        return f"{base} missing"
+    if col.startswith("dev_"):
+        b, d = col[4:], row[col]
+        if pd.isna(d):
+            return "fewer than 5 earlier sessions on this account"
+        return (f"{b} {abs(d):.1f} std {'above' if d > 0 else 'below'} this account's usual "
+                f"({_fmt(row[b])} vs {_fmt(row['ctx_' + b])})")
+    if col.startswith("ctx_"):
+        return f"this account's {col[4:]} is usually {'high' if z > 0 else 'low'} ({_fmt(row[col])})"
+    if col == "hist_n_prev":
+        return f"{int(round(np.expm1(row[col])))} earlier sessions on this account"
+    if col == "hist_log_hours_since_prev":
+        return f"{_fmt(np.expm1(row[col]))} h since the account's previous session"
+    if col == "hist_sessions_prev_24h":
+        return f"{_fmt(row[col])} sessions on this account in the previous 24 h"
+    if col == "perm_has_location":
+        return "has a location permission" if row[col] == 1 else "no location permission"
+    if col.startswith("payload_has_"):
+        return f"sensor {col[12:]} {'reported' if row[col] == 1 else 'not reported'}"
+    if col.startswith("perm_") and col != "perm_count":
+        return f"permission {col[5:]} {'granted' if row[col] == 1 else 'not granted'}"
+    if pd.isna(row[col]):
+        return f"{col} missing"
+    return f"{col} {'high' if z > 0 else 'low'} ({_fmt(row[col])})"
+
+
+def top_reasons(artifact: dict, tier: str, X: pd.DataFrame, k: int = 3) -> list[list[str]]:
+    """For each row of X (features incl. history), the k features that push
+    this tier's score up the most, as text."""
+    if len(X) == 0:
+        return []
+    C, Z, names = contributions(artifact, tier, X)
+    out = []
+    for r in range(len(X)):
+        row, reasons, devs = X.iloc[r], [], set()
+        for j in np.argsort(-C[r]):
+            if C[r, j] <= 0 or len(reasons) == k:
+                break
+            col = names[j].split("__", 1)[1]
+            if col.startswith("dev_"):
+                devs.add(col[4:])
+            elif col.startswith("ctx_") and col[4:] in devs:
+                continue    # "usually X" only restates the deviation already listed
+            text = describe(names[j], Z[r, j], row)
+            if text not in reasons:
+                reasons.append(text)
+        out.append(reasons)
+    return out
 
 
 def save_artifact(path: Path, tier1: Pipeline, tier2: Pipeline, thresholds: dict,
-                  scale_floor: dict, metrics: dict) -> None:
+                  scale_floor: dict, centers: dict, metrics: dict) -> None:
     artifact = {
         "artifact_version": ARTIFACT_VERSION,
         "tier1": tier1,
@@ -166,6 +254,7 @@ def save_artifact(path: Path, tier1: Pipeline, tier2: Pipeline, thresholds: dict
         "categorical_features": CATEGORICAL_FEATURES,
         "thresholds": thresholds,
         "scale_floor": scale_floor,
+        "explain_center": centers,
         "metrics": metrics,
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "sklearn_version": sklearn.__version__,
