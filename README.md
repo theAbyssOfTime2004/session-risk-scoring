@@ -174,6 +174,11 @@ fewer isolated cases. IsolationForest (no labels) reached a PR-AUC of only about
 - **Fair comparison for tier 2:** more alerts always catch more cases. So the
   two-tier system is compared with the old model at **the same number of flagged
   sessions**.
+- **Robustness checks on partitions the design was not chosen with**, because the
+  design and thresholds were picked on the main CV and could flatter it:
+  - *leave one bad account out*: each of the six bad accounts is held out in turn;
+  - *time split*: train only on sessions before a cut-off, evaluate only the
+    later sessions of held-out accounts (the future of new accounts).
 
 ### Results
 
@@ -187,6 +192,17 @@ Mean over 5 seeds, out of fold. Full tables are in `reports/evaluation.md`.
 - Tier 1 PR-AUC: **0.948**, against 0.902 without history (better in 5/5 seeds).
 - At the same number of flags, the two tiers **catch twice as many isolated
   cases**, with higher precision. This holds in every seed (29–33 vs 14–18).
+
+**Robustness checks** (thresholds frozen; same number of flags as the old model):
+
+| check | isolated caught: two tiers vs one model | other findings |
+|---|---|---|
+| leave one bad account out | **31 vs 17** of 63 | the router never sent an unseen bad account to tier 2; 93–99% of each unseen bad account still caught |
+| time split, train on first 50% / 60% / 70% | **9.4 vs 4.8**, **11.2 vs 6.0**, **10.0 vs 5.2** (better in 5/5 seeds each) | tier 1 PR-AUC 0.94–0.95 vs 0.89–0.90 on the later sessions |
+
+The gain holds on both. Catch rates are lower in the time split (26–45% of the
+later isolated cases, vs 49% in the main CV), probably because the models see
+less data.
 
 ### What to expect on new data
 
@@ -209,8 +225,10 @@ Mean over 5 seeds, out of fold. Full tables are in `reports/evaluation.md`.
 1. **Everything rests on 6 bad accounts and 63 isolated cases.** The ± ranges come
    from reshuffling the same 140 accounts. A new kind of attacker may look nothing
    like these six.
-2. **The isolated-case result rests on very few examples.** It is consistent across
-   seeds, but 31 vs 16 out of 63 is still a small sample.
+2. **The isolated-case result rests on very few examples.** It holds across seeds,
+   when each bad account is held out, and on later sessions, but these checks reuse
+   the same 63 cases (only 22–36 of them in the later periods). They show the gain
+   is not luck of one fold layout; they are not independent evidence.
 3. **The `ctx_*` features partly learn "this account behaves like a bad account".**
    This is legitimate, because it uses only the account's own past behaviour,
    never its identity. But it means tier 1 needs about 5 sessions before it knows
