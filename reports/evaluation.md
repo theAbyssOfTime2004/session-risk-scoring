@@ -62,6 +62,47 @@ seed
 4              644            154      798                 30                    15          599             575        20
 ```
 
+## 3. Robustness checks
+
+The design and thresholds above were chosen on the main CV, so its numbers
+can flatter the design. These two checks use partitions it was not chosen
+with. Thresholds stay frozen at the values above (chosen on all accounts, so
+mildly optimistic), and "BASE, same count" again flags as many sessions as
+the two-tier system.
+
+### Leave one bad account out
+
+Six folds; each holds out one of the six mostly-suspicious accounts entirely,
+plus a sixth of the normal accounts. `routed_to_tier2` is the share of the
+held-out bad account's sessions the router mistook for a normal account.
+
+```
+           sessions  positives  routed_to_tier2  caught_two_tier  caught_base_same_n
+account                                                                             
+acct_0003       140        126              0.0            0.976               1.000
+acct_0015        95         86              0.0            0.930               0.942
+acct_0053       128        112              0.0            0.991               0.973
+acct_0071       111        102              0.0            0.990               0.990
+acct_0107        86         74              0.0            0.986               0.986
+acct_0145        94         83              0.0            0.940               0.952
+```
+
+- Isolated positives caught: two-tier **31 / 63** vs BASE 17 / 63 at the same 794 flags
+- Normal-account AP: tier 2 0.147 vs BASE 0.130
+
+### Time split: the future of new accounts
+
+Accounts are split as in the main CV, and models are trained only on sessions
+before a cut-off and evaluated only on sessions after it (mean over the 5 seeds).
+
+```
+                late_sessions  late_isolated  pr_auc_base  pr_auc_tier1  normal_ap_base  normal_ap_tier2  flagged  isolated_two_tier  isolated_base_same_n  isolated_seeds_better  isolated_seeds_worse
+train_on_first                                                                                                                                                                                         
+50%                    7684.0           36.0        0.894         0.937           0.079            0.122    370.8                9.4                   4.8                      5                     0
+60%                    6147.0           27.0        0.900         0.946           0.076            0.147    338.6               11.2                   6.0                      5                     0
+70%                    4611.0           22.0        0.891         0.945           0.084            0.150    268.2               10.0                   5.2                      5                     0
+```
+
 ### Largest tier-1 coefficients (standardised features)
 
 ```

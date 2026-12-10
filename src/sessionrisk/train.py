@@ -21,6 +21,8 @@ Two stages:
    features are recomputed inside every fold (the scale floor is learnt from
    the training fold only), both tiers are fitted on the training fold, and
    the result is compared with the BASE model at the same number of alerts.
+3. Robustness checks on partitions the design was NOT chosen with:
+   leave-one-bad-account-out and a time split (future sessions of new accounts).
 The saved artifact is the two-tier model (model.py).
 """
 
@@ -209,28 +211,133 @@ def results_table(results) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def two_tier_cv(X, y, groups, timestamps) -> list[dict]:
-    """Out-of-fold scores per seed: BASE (s0), tier 1 (s1) and tier 2 (s2).
+def _fold_scores(X, y, groups, timestamps, tr, va):
+    """Fit BASE, tier 1 and tier 2 on rows `tr`; score rows `va`.
 
-    Same folds as cross_validate. Inside each fold the history scale floor is
-    fitted on the training fold, and tier 2 is fitted on the training fold's
-    mostly-normal accounts only. History features of a validation session use
-    only earlier sessions of its own (validation) account, as in the stream.
+    The history scale floor is fitted on `tr`, and tier 2 on the mostly-normal
+    accounts of `tr` only. History features of a scored session use only
+    earlier sessions of its own account, as in the stream.
     """
+    Xh = add_history_columns(X, groups, timestamps, fit_scale_floor(X.iloc[tr]))
+    normal = tr[mostly_normal_accounts(y[tr], groups[tr])]
+    s0 = build_pipeline("logreg").fit(X.iloc[tr], y[tr]).predict_proba(X.iloc[va])[:, 1]
+    s1 = build_pipeline("logreg", MODEL_NUMERIC).fit(Xh.iloc[tr], y[tr]).predict_proba(Xh.iloc[va])[:, 1]
+    s2 = build_pipeline("logreg", MODEL_NUMERIC).fit(
+        Xh.iloc[normal], y[normal]).predict_proba(Xh.iloc[va])[:, 1]
+    return s0, s1, s2
+
+
+def two_tier_flags(s1, s2, prior, thresholds):
+    """(tier-1 alerts, tier-2 reviews), exactly as model.score_frame decides."""
+    t1 = s1 >= thresholds["tier1"]
+    t2 = ~t1 & (prior < thresholds["route"]) & (s2 >= thresholds["tier2"])
+    return t1, t2
+
+
+def two_tier_cv(X, y, groups, timestamps) -> list[dict]:
+    """Out-of-fold scores per seed: BASE (s0), tier 1 (s1) and tier 2 (s2),
+    on the same folds as cross_validate."""
     runs = []
     for seed in SEEDS:
         s0, s1, s2 = (np.zeros(len(y)) for _ in range(3))
         for tr, va in _cv("group", seed).split(X, y, groups):
-            Xh = add_history_columns(X, groups, timestamps, fit_scale_floor(X.iloc[tr]))
-            normal = tr[mostly_normal_accounts(y[tr], groups[tr])]
-            s0[va] = build_pipeline("logreg").fit(X.iloc[tr], y[tr]).predict_proba(X.iloc[va])[:, 1]
-            s1[va] = build_pipeline("logreg", MODEL_NUMERIC).fit(
-                Xh.iloc[tr], y[tr]).predict_proba(Xh.iloc[va])[:, 1]
-            s2[va] = build_pipeline("logreg", MODEL_NUMERIC).fit(
-                Xh.iloc[normal], y[normal]).predict_proba(Xh.iloc[va])[:, 1]
+            s0[va], s1[va], s2[va] = _fold_scores(X, y, groups, timestamps, tr, va)
         runs.append({"s0": s0, "s1": s1, "s2": s2,
                      "prior": prior_score_means(s1, groups, timestamps)})
     return runs
+
+
+def _top_n(scores, n, mask=None):
+    """Boolean mask of the n highest scores (within `mask` if given)."""
+    idx = np.arange(len(scores)) if mask is None else np.where(mask)[0]
+    out = np.zeros(len(scores), bool)
+    out[idx[np.argsort(-scores[idx])[:n]]] = True
+    return out
+
+
+def leave_one_bad_account_out(X, y, groups, timestamps, thresholds, seed=0) -> dict:
+    """Robustness check on a partition the design was NOT chosen with.
+
+    Six folds; each holds out ONE of the six mostly-suspicious accounts entirely,
+    plus a sixth of the normal accounts. So every bad account is scored by models
+    that never saw it, and the router must recognise it from behaviour alone.
+    Thresholds are the frozen ones from the main CV.
+    """
+    rate = pd.Series(y).groupby(groups).mean()
+    bad = sorted(rate[rate > 0.5].index)
+    normal = np.array(sorted(rate[rate <= 0.5].index))
+    parts = np.array_split(np.random.default_rng(seed).permutation(normal), len(bad))
+    s0, s1, s2 = (np.zeros(len(y)) for _ in range(3))
+    for acct, part in zip(bad, parts):
+        va = np.where(np.isin(groups, [acct, *part]))[0]
+        tr = np.setdiff1d(np.arange(len(y)), va)
+        s0[va], s1[va], s2[va] = _fold_scores(X, y, groups, timestamps, tr, va)
+    prior = prior_score_means(s1, groups, timestamps)
+    t1, t2 = two_tier_flags(s1, s2, prior, thresholds)
+    flagged = t1 | t2
+    same_n = _top_n(s0, int(flagged.sum()))
+    rows = []
+    for acct in bad:
+        m = groups == acct
+        pos = m & (y == 1)
+        rows.append({"account": acct, "sessions": int(m.sum()), "positives": int(pos.sum()),
+                     "routed_to_tier2": float((~t1 & (prior < thresholds["route"]) & m).mean()
+                                              / m.mean()),
+                     "caught_two_tier": float((flagged & pos).sum() / pos.sum()),
+                     "caught_base_same_n": float((same_n & pos).sum() / pos.sum())})
+    B = mostly_normal_accounts(y, groups)
+    iso = B & (y == 1)
+    return {"accounts": pd.DataFrame(rows).set_index("account"), "flagged": int(flagged.sum()),
+            "isolated_two_tier": int((flagged & iso).sum()),
+            "isolated_base_same_n": int((same_n & iso).sum()), "isolated_total": int(iso.sum()),
+            "normal_ap_tier2": average_precision_score(y[B], s2[B]),
+            "normal_ap_base": average_precision_score(y[B], s0[B])}
+
+
+def time_split(X, y, groups, timestamps, thresholds, fractions=(0.5, 0.6, 0.7)) -> pd.DataFrame:
+    """Robustness check: the future AND new accounts.
+
+    Accounts are split as in the main CV, and in addition models are trained
+    only on sessions before a time cut-off and evaluated only on sessions after
+    it. Held-out accounts' earlier sessions still feed their own history (as a
+    live account would), but are not scored for the evaluation. Thresholds are
+    the frozen ones from the main CV.
+    """
+    t = np.array([np.nan if v is None else v for v in timestamps], dtype=float)
+    B = mostly_normal_accounts(y, groups)
+    iso = B & (y == 1)
+    rows = []
+    for frac in fractions:
+        cut = np.nanquantile(t, frac)
+        early, late = t <= cut, t > cut
+        for seed in SEEDS:
+            s0, s1, s2 = (np.zeros(len(y)) for _ in range(3))
+            for tr_acc, va in _cv("group", seed).split(X, y, groups):
+                tr = tr_acc[early[tr_acc]]
+                s0[va], s1[va], s2[va] = _fold_scores(X, y, groups, timestamps, tr, va)
+            prior = prior_score_means(s1, groups, timestamps)
+            t1, t2 = two_tier_flags(s1, s2, prior, thresholds)
+            flagged = (t1 | t2) & late
+            same_n = _top_n(s0, int(flagged.sum()), late)
+            L, LB = late, late & B
+            rows.append({"train_on_first": f"{frac:.0%}", "seed": seed,
+                         "late_sessions": int(L.sum()), "late_isolated": int((iso & L).sum()),
+                         "pr_auc_base": average_precision_score(y[L], s0[L]),
+                         "pr_auc_tier1": average_precision_score(y[L], s1[L]),
+                         "normal_ap_base": average_precision_score(y[LB], s0[LB]),
+                         "normal_ap_tier2": average_precision_score(y[LB], s2[LB]),
+                         "flagged": int(flagged.sum()),
+                         "isolated_two_tier": int((flagged & iso).sum()),
+                         "isolated_base_same_n": int((same_n & iso).sum()),
+                         "tp_two_tier": int((flagged & (y == 1)).sum()),
+                         "tp_base_same_n": int((same_n & (y == 1)).sum())})
+    df = pd.DataFrame(rows)
+    out = df.drop(columns="seed").groupby("train_on_first").mean()
+    out["isolated_seeds_better"] = df.groupby("train_on_first").apply(
+        lambda g: int((g.isolated_two_tier > g.isolated_base_same_n).sum()), include_groups=False)
+    out["isolated_seeds_worse"] = df.groupby("train_on_first").apply(
+        lambda g: int((g.isolated_two_tier < g.isolated_base_same_n).sum()), include_groups=False)
+    return out
 
 
 def two_tier_thresholds(runs, y) -> dict:
@@ -254,8 +361,7 @@ def evaluate_two_tier(runs, y, groups, thresholds, base_threshold) -> dict:
     persistent = ~mostly_normal_accounts(y, groups) & (y == 1)
     rows = []
     for seed, r in zip(SEEDS, runs):
-        t1 = r["s1"] >= thresholds["tier1"]
-        t2 = ~t1 & (r["prior"] < thresholds["route"]) & (r["s2"] >= thresholds["tier2"])
+        t1, t2 = two_tier_flags(r["s1"], r["s2"], r["prior"], thresholds)
         flagged = t1 | t2
         n = int(flagged.sum())
         same_n = np.zeros(len(y), bool)
@@ -311,6 +417,12 @@ def main() -> None:
     print(f"thresholds: {json.dumps({k: round(v, 4) for k, v in thresholds.items()})}")
     print(ev["per_seed"].round(3).to_string())
 
+    print("\n3. robustness checks")
+    lobo = leave_one_bad_account_out(X, y, groups, timestamps, thresholds)
+    print(lobo["accounts"].round(3).to_string())
+    tsplit = time_split(X, y, groups, timestamps, thresholds)
+    print(tsplit.round(3).to_string())
+
     floor = fit_scale_floor(X)
     Xh = add_history_columns(X, groups, timestamps, floor)
     normal = mostly_normal_accounts(y, groups)
@@ -336,11 +448,12 @@ def main() -> None:
     names = tier1.named_steps["pre"].get_feature_names_out()
     coefs = pd.Series(tier1.named_steps["clf"].coef_[0], index=names)
     top = coefs.reindex(coefs.abs().sort_values(ascending=False).index).head(15)
-    write_report(args.report, results, base_op, tier1_op, thresholds, ev, top, y, groups)
+    write_report(args.report, results, base_op, tier1_op, thresholds, ev, top, y, groups, lobo, tsplit)
     print(f"wrote {args.report.relative_to(ROOT)}")
 
 
-def write_report(path: Path, results, base_op, tier1_op, thresholds, ev, top, y, groups) -> None:
+def write_report(path: Path, results, base_op, tier1_op, thresholds, ev, top, y, groups,
+                 lobo, tsplit) -> None:
     m, n_iso, n_per = ev["mean"], ev["isolated_total"], ev["persistent_total"]
     lines = [
         "# Model evaluation",
@@ -412,6 +525,38 @@ def write_report(path: Path, results, base_op, tier1_op, thresholds, ev, top, y,
         "```",
         ps[["tier1_alerts", "tier2_reviews", "flagged", "two_tier_isolated",
             "base_same_n_isolated", "two_tier_tp", "base_same_n_tp", "tier2_tp"]].to_string(),
+        "```",
+        "",
+        "## 3. Robustness checks",
+        "",
+        "The design and thresholds above were chosen on the main CV, so its numbers",
+        "can flatter the design. These two checks use partitions it was not chosen",
+        "with. Thresholds stay frozen at the values above (chosen on all accounts, so",
+        "mildly optimistic), and \"BASE, same count\" again flags as many sessions as",
+        "the two-tier system.",
+        "",
+        "### Leave one bad account out",
+        "",
+        "Six folds; each holds out one of the six mostly-suspicious accounts entirely,",
+        "plus a sixth of the normal accounts. `routed_to_tier2` is the share of the",
+        "held-out bad account's sessions the router mistook for a normal account.",
+        "",
+        "```", lobo["accounts"].round(3).to_string(), "```",
+        "",
+        f"- Isolated positives caught: two-tier **{lobo['isolated_two_tier']} / {lobo['isolated_total']}**"
+        f" vs BASE {lobo['isolated_base_same_n']} / {lobo['isolated_total']} at the same "
+        f"{lobo['flagged']} flags",
+        f"- Normal-account AP: tier 2 {lobo['normal_ap_tier2']:.3f} vs BASE {lobo['normal_ap_base']:.3f}",
+        "",
+        "### Time split: the future of new accounts",
+        "",
+        "Accounts are split as in the main CV, and models are trained only on sessions",
+        "before a cut-off and evaluated only on sessions after it (mean over the 5 seeds).",
+        "",
+        "```",
+        tsplit[["late_sessions", "late_isolated", "pr_auc_base", "pr_auc_tier1", "normal_ap_base",
+                "normal_ap_tier2", "flagged", "isolated_two_tier", "isolated_base_same_n",
+                "isolated_seeds_better", "isolated_seeds_worse"]].round(3).to_string(),
         "```",
         "",
         "### Largest tier-1 coefficients (standardised features)",
