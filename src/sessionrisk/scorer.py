@@ -25,6 +25,22 @@ Delivery and failure semantics
 - The model is loaded and checked before the scorer joins the group. If it
   cannot be loaded, the process exits non-zero without consuming anything, so
   no message is lost; they wait in the stream for a scorer that works.
+
+Account state
+-------------
+The model compares each session with its account's earlier sessions
+(history.py), so the scorer keeps one small state per account in a Redis hash.
+For each batch: read the states of the accounts in it, score in arrival order,
+write the results, then save the new states AND acknowledge the messages in a
+single Redis transaction. A crash before that transaction leaves both the
+state and the messages untouched, so the redelivered batch is scored exactly
+as the first time; a crash after it has nothing left to redo. A session is
+therefore never counted twice in its account's history.
+
+History needs an account's sessions in order. One scorer reads the stream in
+order. With several scorers, two sessions of the same account could be scored
+at the same time against the same state; at larger scale the stream would be
+partitioned by account_id (one partition per consumer), see README.
 """
 
 from __future__ import annotations
@@ -43,7 +59,8 @@ import numpy as np
 import redis
 
 from .config import Config
-from .model import load_artifact, records_to_frame
+from .history import AccountState, epoch_seconds
+from .model import load_artifact, records_to_frame, score_frame
 
 log = logging.getLogger("scorer")
 
@@ -58,6 +75,11 @@ CRITICAL_FEATURES = ("handshake_ms", "retry_count", "payload_sensor_count")
 class BatchResult:
     scored: list[dict] = field(default_factory=list)
     dead: list[dict] = field(default_factory=list)
+    states: dict = field(default_factory=dict)   # account_id -> updated AccountState
+
+# Sessions without an account_id get a throwaway state: scored without history,
+# never saved (they cannot be linked to any other session).
+_NO_ACCOUNT = "\x00no-account:"
 
 
 def _now_iso() -> str:
@@ -85,8 +107,12 @@ def decode(stream_id: str, fields: dict) -> tuple[dict | None, dict | None]:
     return record, None
 
 
-def score_messages(artifact: dict, messages: list[tuple[str, dict]]) -> BatchResult:
-    """Score a batch of (stream_id, fields) messages. Never raises."""
+def score_messages(artifact: dict, messages: list[tuple[str, dict]], states: dict) -> BatchResult:
+    """Score a batch of (stream_id, fields) messages in order. Never raises.
+
+    `states` holds the current AccountState of (at least) the accounts in the
+    batch; it is not modified. The updated states are returned in the result.
+    """
     out = BatchResult()
     good: list[tuple[str, dict, dict]] = []
     for stream_id, fields in messages:
@@ -98,51 +124,70 @@ def score_messages(artifact: dict, messages: list[tuple[str, dict]]) -> BatchRes
     if not good:
         return out
     try:
-        out.scored.extend(_score(artifact, good))
+        rows, new = _score(artifact, good, states)
+        out.scored.extend(rows)
+        out.states.update(new)
     except Exception:  # noqa: BLE001 - isolate the bad record, never stop the loop
         log.exception("batch of %d failed; retrying record by record", len(good))
+        current = dict(states)
         for item in good:
             try:
-                out.scored.extend(_score(artifact, [item]))
+                rows, new = _score(artifact, [item], current)
             except Exception as exc:  # noqa: BLE001
                 out.dead.append(_dead(item[0], item[1], f"scoring failed: {exc!r}"))
+                continue
+            current.update(new)
+            out.scored.extend(rows)
+            out.states.update(new)
     return out
 
 
-def _score(artifact: dict, items: list[tuple[str, dict, dict]]) -> list[dict]:
+def account_key(stream_id: str, record: dict) -> str:
+    acct = str(record.get("account_id") or "").strip()
+    return acct or _NO_ACCOUNT + stream_id
+
+
+def _score(artifact: dict, items: list[tuple[str, dict, dict]], states: dict) -> tuple[list[dict], dict]:
     frame, issues = records_to_frame([rec for _, _, rec in items])
-    scores = artifact["pipeline"].predict_proba(frame)[:, 1]
-    if not np.all(np.isfinite(scores)):
-        raise ValueError("model returned a non-finite score")
-    threshold = artifact["threshold"]
+    accounts = [account_key(sid, rec) for sid, _, rec in items]
+    timestamps = [epoch_seconds(rec.get("event_ts")) for _, _, rec in items]
+    res = score_frame(artifact, frame, accounts, timestamps, states)
     degraded = frame[list(CRITICAL_FEATURES)].isna().any(axis=1).to_numpy()
     now_ms = time.time() * 1000
     results = []
-    for (stream_id, fields, rec), score, rec_issues, is_degraded in zip(items, scores, issues, degraded):
-        if score >= threshold:
-            decision = "alert"
-        elif is_degraded:
-            decision = "review"
+    for i, (stream_id, fields, rec) in enumerate(items):
+        if res["tier1"][i]:
+            decision, reason = "alert", "risk"
+        elif degraded[i]:
+            decision, reason = "review", "unreliable_input"
+        elif res["tier2"][i]:
+            decision, reason = "review", "unusual_for_account"
         else:
-            decision = "pass"
+            decision, reason = "pass", ""
         sent = fields.get("sent_at_ms")
         try:
             latency = round(now_ms - float(sent), 1)
         except (TypeError, ValueError):
             latency = None
+        prior = res["prior_mean"][i]
         results.append({
             "session_id": str(rec["session_id"]).strip(),
             "account_id": rec.get("account_id"),
             "event_ts": rec.get("event_ts") or None,
-            "risk_score": round(float(score), 6),
+            "risk_score": round(float(res["risk_score"][i]), 6),
             "decision": decision,
-            "issues": rec_issues,
+            "reason": reason,
+            "review_score": round(float(res["review_score"][i]), 6),
+            "account_prior_sessions": int(round(np.expm1(res["history_n"][i]))),
+            "account_prior_mean_score": None if np.isnan(prior) else round(float(prior), 4),
+            "issues": issues[i],
             "stream_id": stream_id,
             "scored_at": _now_iso(),
             "latency_ms": latency,
             "model_trained_at": artifact["trained_at"],
         })
-    return results
+    new_states = {a: st for a, st in res["states"].items() if not a.startswith(_NO_ACCOUNT)}
+    return results, new_states
 
 
 class JsonlSink:
@@ -215,22 +260,40 @@ class Scorer:
         return claimed
 
     # --- processing -------------------------------------------------------
+    def load_states(self, messages: list[tuple[str, dict]]) -> dict:
+        accounts = []
+        for stream_id, fields in messages:
+            record, _ = decode(stream_id, fields)
+            if record is not None:
+                accounts.append(account_key(stream_id, record))
+        accounts = [a for a in dict.fromkeys(accounts) if not a.startswith(_NO_ACCOUNT)]
+        if not accounts:
+            return {}
+        raw = self.r.hmget(self.cfg.state_key, accounts)
+        return {a: AccountState.from_json(v) for a, v in zip(accounts, raw)}
+
     def handle(self, messages: list[tuple[str, dict]]) -> None:
-        result = score_messages(self.artifact, messages)
+        result = score_messages(self.artifact, messages, self.load_states(messages))
         self.scored_sink.write(result.scored)
         if result.dead:
             self.dead_sink.write(result.dead)
-            pipe = self.r.pipeline(transaction=False)
-            for d in result.dead:
-                pipe.xadd(self.cfg.dead_letter_key, {k: json.dumps(v) for k, v in d.items()},
-                          maxlen=self.cfg.stream_maxlen, approximate=True)
-            pipe.execute()
-        # Acknowledge only once results are durably written (at-least-once).
-        self.r.xack(self.cfg.stream_key, self.cfg.group, *[i for i, _ in messages])
+        # Results are on disk. Now, atomically: dead letters, new account
+        # states, and the acknowledgement (at-least-once for output rows,
+        # exactly-once for account history).
+        pipe = self.r.pipeline(transaction=True)
+        for d in result.dead:
+            pipe.xadd(self.cfg.dead_letter_key, {k: json.dumps(v) for k, v in d.items()},
+                      maxlen=self.cfg.stream_maxlen, approximate=True)
+        if result.states:
+            pipe.hset(self.cfg.state_key, mapping={a: st.to_json() for a, st in result.states.items()})
+        pipe.xack(self.cfg.stream_key, self.cfg.group, *[i for i, _ in messages])
+        pipe.execute()
         self.counts["messages"] += len(messages)
         self.counts["dead"] += len(result.dead)
         for row in result.scored:
             self.counts[row["decision"]] += 1
+            if row["reason"] == "unusual_for_account":
+                self.counts["unusual_for_account"] += 1
             if row["issues"]:
                 self.counts["with_issues"] += 1
             if row["latency_ms"] is not None:
@@ -250,9 +313,10 @@ class Scorer:
             pass
         lat = np.array(self.latencies) if self.latencies else None
         c = self.counts
-        log.info("processed=%d pass=%d alert=%d review=%d dead=%d with_issues=%d lag=%s "
-                 "latency_ms p50=%s p95=%s",
-                 c["messages"], c["pass"], c["alert"], c["review"], c["dead"], c["with_issues"], lag,
+        log.info("processed=%d pass=%d alert=%d review=%d (unusual_for_account=%d) dead=%d "
+                 "with_issues=%d lag=%s latency_ms p50=%s p95=%s",
+                 c["messages"], c["pass"], c["alert"], c["review"], c["unusual_for_account"], c["dead"],
+                 c["with_issues"], lag,
                  None if lat is None else round(float(np.percentile(lat, 50)), 1),
                  None if lat is None else round(float(np.percentile(lat, 95)), 1))
 
@@ -294,7 +358,9 @@ def main() -> int:
         log.critical("cannot load model from %s: %s. Not consuming; messages stay queued.",
                      cfg.model_path, exc)
         return 2
-    log.info("loaded model trained %s (threshold %.3f)", artifact["trained_at"], artifact["threshold"])
+    t = artifact["thresholds"]
+    log.info("loaded model trained %s (tier1 %.3f, tier2 %.3f, route %.2f)",
+             artifact["trained_at"], t["tier1"], t["tier2"], t["route"])
 
     from .replay import connect
     scorer = Scorer(cfg, artifact, connect(cfg.redis_url))

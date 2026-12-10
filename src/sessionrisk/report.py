@@ -24,7 +24,8 @@ import numpy as np
 
 from .config import Config
 
-CSV_COLUMNS = ["session_id", "account_id", "event_ts", "risk_score", "decision", "issues",
+CSV_COLUMNS = ["session_id", "account_id", "event_ts", "risk_score", "decision", "reason",
+               "review_score", "account_prior_sessions", "account_prior_mean_score", "issues",
                "latency_ms", "scored_at"]
 
 
@@ -91,7 +92,13 @@ def main() -> int:
     print(f"\ninput rows:        {expected}")
     print(f"scored sessions:   {len(scored)}  (duplicates from redelivery dropped: {raw - len(scored)})")
     print(f"dead-lettered:     {len(dead)}")
+    reasons = Counter(r.get("reason") for r in scored.values() if r["decision"] == "review")
     print("decisions:         " + ", ".join(f"{k}={decisions[k]}" for k in ("pass", "alert", "review")))
+    print("review reasons:    " + ", ".join(f"{k}={v}" for k, v in sorted(reasons.items())))
+    alerted_accounts = {r["account_id"] for r in scored.values() if r["decision"] == "alert"}
+    unusual = [r for r in scored.values() if r.get("reason") == "unusual_for_account"]
+    print(f"accounts with alerts: {len(alerted_accounts)}; "
+          f"accounts with an unusual_for_account review: {len({r['account_id'] for r in unusual})}")
     print(f"with field issues: {sum(1 for r in scored.values() if r.get('issues'))}")
     if lat.size:
         print(f"end-to-end latency ms: p50={np.percentile(lat, 50):.1f} "
@@ -102,11 +109,16 @@ def main() -> int:
         print("\nhighest-risk sessions:")
         for r in sorted(flagged, key=lambda r: -r["risk_score"])[:5]:
             print(f"  {r['session_id']}  score={r['risk_score']:.3f}  {r['decision']}")
-        reviews = [r for r in flagged if r["decision"] == "review"]
+        reviews = [r for r in flagged if r.get("reason") == "unreliable_input"]
         if reviews:
             print("\nsent to review (score unreliable, key field missing):")
             for r in reviews:
                 print(f"  {r['session_id']}  score={r['risk_score']:.3f}  issues={','.join(r['issues'])}")
+    if unusual:
+        print("\nhighest unusual_for_account reviews (tier 2: normal account, session unlike its history):")
+        for r in sorted(unusual, key=lambda r: -r["review_score"])[:5]:
+            print(f"  {r['session_id']}  {r['account_id']}  review_score={r['review_score']:.3f}  "
+                  f"risk_score={r['risk_score']:.3f}  prior_sessions={r['account_prior_sessions']}")
     for d in dead.values():
         print(f"\ndead-letter {d['stream_id']}: {d['error']}")
     return 0

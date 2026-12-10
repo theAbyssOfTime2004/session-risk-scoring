@@ -27,6 +27,7 @@ class Config:
     redis_url: str = field(default_factory=lambda: _env("REDIS_URL", "redis://localhost:6379/0"))
     stream_key: str = field(default_factory=lambda: _env("STREAM_KEY", "sessions"))
     dead_letter_key: str = field(default_factory=lambda: _env("DEAD_LETTER_KEY", "sessions:dead"))
+    state_key: str = field(default_factory=lambda: _env("STATE_KEY", "sessions:account_state"))
     group: str = field(default_factory=lambda: _env("CONSUMER_GROUP", "scorers"))
     consumer: str = field(default_factory=lambda: _env("CONSUMER_NAME", socket.gethostname()))
     stream_maxlen: int = field(default_factory=lambda: int(_env("STREAM_MAXLEN", "1000000")))

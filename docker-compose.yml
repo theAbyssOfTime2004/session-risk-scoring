@@ -1,5 +1,7 @@
 # Session risk scoring pipeline: Redis Streams broker, a replay producer and a
-# scorer (scalable: `docker compose up --scale scorer=3`).
+# scorer. The scorer keeps per-account history in Redis and needs each
+# account's sessions in order, so it runs as a single consumer; scaling out
+# means partitioning the stream by account_id (see README).
 #
 # Every setting below has a default and can be overridden from the shell or a
 # .env file, e.g. `REPLAY_RATE=0 make run`. Redis is not published on a host

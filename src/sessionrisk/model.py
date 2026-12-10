@@ -1,8 +1,20 @@
-"""Model definition, feature matrix construction and artifact I/O.
+"""Model definition, feature matrix construction, two-tier scoring and artifact I/O.
 
-The artifact is a single joblib file holding the fitted sklearn pipeline plus
-everything the scorer needs to use it correctly (column order, decision
-threshold, library versions). Training writes it; the stream scorer only reads.
+Two models, both logistic regression on the session features plus the
+account-history features (history.py):
+
+- tier 1, trained on every account: the risk score. A session at or above its
+  threshold is an alert. It mostly recognises accounts that behave like the
+  few persistently suspicious ones.
+- tier 2, trained only on mostly-normal accounts: a specialist for the rare
+  suspicious session inside an otherwise normal account. It is consulted only
+  for sessions tier 1 did not alert on, in accounts whose earlier sessions
+  looked normal to tier 1, and sends its top ~1% to review.
+
+The artifact is a single joblib file holding both fitted pipelines plus
+everything the scorer needs to use them correctly (feature lists, thresholds,
+the history scale floor, library versions). Training writes it; the stream
+scorer only reads. `score_frame` is the one scoring routine both use.
 """
 
 from __future__ import annotations
@@ -12,6 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pandas as pd
 import sklearn
 from sklearn.compose import ColumnTransformer
@@ -22,8 +35,13 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from .features import extract_features, feature_names
+from .history import HISTORY_BASE, HISTORY_FEATURES, AccountState
 
-ARTIFACT_VERSION = 1
+ARTIFACT_VERSION = 2
+
+# Tier 2 routing and budget (notebook section 10).
+ROUTE_THRESHOLD = 0.2    # account's mean tier-1 score so far must be below this
+REVIEW_BUDGET = 0.01     # tier 2 threshold is set to review about 1% of sessions
 
 ALL_NUMERIC, ALL_CATEGORICAL = feature_names()
 
@@ -53,6 +71,13 @@ EXCLUDED_FROM_MODEL = {
 
 NUMERIC_FEATURES = [c for c in ALL_NUMERIC if c not in EXCLUDED_FROM_MODEL]
 CATEGORICAL_FEATURES = [c for c in ALL_CATEGORICAL if c not in EXCLUDED_FROM_MODEL]
+MODEL_NUMERIC = NUMERIC_FEATURES + HISTORY_FEATURES   # what both tiers are trained on
+
+
+def mostly_normal_accounts(y, groups) -> np.ndarray:
+    """Row mask: sessions of accounts where at most half the sessions are
+    suspicious. The tier-2 specialist is trained on these rows only."""
+    return pd.Series(np.asarray(y)).groupby(np.asarray(groups)).transform("mean").to_numpy() <= 0.5
 
 
 def records_to_frame(records) -> tuple[pd.DataFrame, list[list[str]]]:
@@ -94,13 +119,53 @@ def build_pipeline(kind: str = "logreg", numeric=None, categorical=None) -> Pipe
     return Pipeline([("pre", pre), ("clf", clf)])
 
 
-def save_artifact(path: Path, pipeline: Pipeline, threshold: float, metrics: dict) -> None:
+def score_frame(artifact: dict, frame: pd.DataFrame, accounts, timestamps, states: dict) -> dict:
+    """Score sessions in arrival order with both tiers.
+
+    `frame` holds the session features (records_to_frame), `timestamps` epoch
+    seconds or None, `states` maps account_id -> AccountState for at least the
+    accounts in this batch. States are copied, never modified in place: the
+    updated ones are returned under "states", so a caller can discard them if
+    anything later fails. Within a batch, sessions of the same account see
+    each other in order, exactly as if they had arrived one by one.
+    """
+    floor = artifact["scale_floor"]
+    work = {a: AccountState.from_json(states[a].to_json()) if a in states else AccountState()
+            for a in dict.fromkeys(accounts)}
+    base = frame[list(HISTORY_BASE)].astype(float).to_numpy()
+    hist = []
+    for i, acct in enumerate(accounts):
+        numeric = dict(zip(HISTORY_BASE, base[i]))
+        hist.append(work[acct].features(numeric, timestamps[i], floor))
+        work[acct].observe(numeric, timestamps[i])
+    X = pd.concat([frame.reset_index(drop=True),
+                   pd.DataFrame(hist, columns=HISTORY_FEATURES)], axis=1)
+    s1 = artifact["tier1"].predict_proba(X)[:, 1]
+    s2 = artifact["tier2"].predict_proba(X)[:, 1]
+    if not (np.all(np.isfinite(s1)) and np.all(np.isfinite(s2))):
+        raise ValueError("model returned a non-finite score")
+    t = artifact["thresholds"]
+    prior = np.full(len(accounts), np.nan)
+    for i, acct in enumerate(accounts):           # routing needs the scores of earlier sessions
+        prior[i] = work[acct].prior_score_mean()
+        work[acct].observe_score(float(s1[i]))
+    tier1 = s1 >= t["tier1"]
+    routed = ~tier1 & (prior < t["route"])         # NaN (first session) is never routed
+    tier2 = routed & (s2 >= t["tier2"])
+    return {"risk_score": s1, "review_score": s2, "prior_mean": prior, "tier1": tier1,
+            "tier2": tier2, "history_n": X["hist_n_prev"].to_numpy(), "states": work}
+
+
+def save_artifact(path: Path, tier1: Pipeline, tier2: Pipeline, thresholds: dict,
+                  scale_floor: dict, metrics: dict) -> None:
     artifact = {
         "artifact_version": ARTIFACT_VERSION,
-        "pipeline": pipeline,
-        "numeric_features": NUMERIC_FEATURES,
+        "tier1": tier1,
+        "tier2": tier2,
+        "numeric_features": MODEL_NUMERIC,
         "categorical_features": CATEGORICAL_FEATURES,
-        "threshold": threshold,
+        "thresholds": thresholds,
+        "scale_floor": scale_floor,
         "metrics": metrics,
         "trained_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "sklearn_version": sklearn.__version__,
@@ -120,7 +185,9 @@ def load_artifact(path: Path) -> dict:
             f"model was trained with scikit-learn {artifact['sklearn_version']} but "
             f"{sklearn.__version__} is installed; install requirements.txt"
         )
-    if artifact["numeric_features"] != NUMERIC_FEATURES or \
+    if artifact["numeric_features"] != MODEL_NUMERIC or \
             artifact["categorical_features"] != CATEGORICAL_FEATURES:
         raise ValueError("model feature list does not match this code version; retrain")
+    if set(artifact["scale_floor"]) != set(HISTORY_BASE):
+        raise ValueError("model history configuration does not match this code version; retrain")
     return artifact

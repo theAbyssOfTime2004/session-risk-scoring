@@ -1,14 +1,40 @@
 {
-  "model": "CHOSEN: logreg, engineered features",
+  "model": "two-tier logistic regression with account history",
   "evaluation": "GroupKFold(k=5, shuffled) by account_id, seeds [0, 1, 2, 3, 4]",
-  "pr_auc": 0.9024535627701648,
-  "roc_auc": 0.9857901424249548,
   "base_rate": 0.0420353982300885,
-  "threshold": 0.424780220493186,
-  "precision": 0.8528,
-  "recall": 0.8250773993808049,
-  "f1": 0.8387096774193549,
-  "alert_rate": 0.04066892243623113,
-  "recall_at_top5pct": 0.891640866873065,
-  "precision_at_top5pct": 0.7490247074122237
+  "tier1_pr_auc": 0.9475884550848847,
+  "base_pr_auc": 0.9024535627701648,
+  "tier1_operating_point": {
+    "threshold": 0.3673356220405042,
+    "precision": 0.9250398724082934,
+    "recall": 0.8978328173374613,
+    "f1": 0.9112333071484682,
+    "alert_rate": 0.04079906298802707,
+    "recall_at_top5pct": 0.93343653250774,
+    "precision_at_top5pct": 0.7841352405721717
+  },
+  "thresholds": {
+    "tier1": 0.3673356220405042,
+    "tier2": 0.0640275025680875,
+    "route": 0.2
+  },
+  "review_budget": 0.01,
+  "two_tier_mean_per_seed": {
+    "pr_auc_base": 0.9024535627701648,
+    "pr_auc_tier1": 0.9475884550848847,
+    "tier1_alerts": 628.4,
+    "tier2_reviews": 156.6,
+    "flagged": 785.0,
+    "two_tier_tp": 595.4,
+    "two_tier_isolated": 31.0,
+    "two_tier_persistent": 564.4,
+    "tier2_tp": 20.8,
+    "base_same_n_tp": 574.6,
+    "base_same_n_isolated": 16.0,
+    "base_same_n_persistent": 558.6,
+    "base_alerts": 623.0,
+    "base_isolated": 9.4,
+    "base_persistent": 516.8
+  },
+  "isolated_positives": 63
 }

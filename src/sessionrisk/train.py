@@ -13,6 +13,15 @@ is computed too, only to show the gap.
 
 Folds are repeated with different seeds because with so few "bad" accounts the
 score depends a lot on which account lands in which fold.
+
+Two stages:
+1. Session features (`build_experiments`): every feature decision, compared
+   with the BASE model seed by seed.
+2. Account history and the two-tier decision (`two_tier_cv`): history
+   features are recomputed inside every fold (the scale floor is learnt from
+   the training fold only), both tiers are fitted on the training fold, and
+   the result is compared with the BASE model at the same number of alerts.
+The saved artifact is the two-tier model (model.py).
 """
 
 from __future__ import annotations
@@ -27,8 +36,10 @@ from sklearn.metrics import average_precision_score, precision_recall_curve, roc
 from sklearn.model_selection import GroupKFold, StratifiedKFold
 
 from .features import CATEGORICAL_COLUMNS, NUMERIC_COLUMNS, to_float
-from .model import (CATEGORICAL_FEATURES, NUMERIC_FEATURES, build_pipeline,
-                    records_to_frame, save_artifact)
+from .history import add_history_columns, epoch_seconds, fit_scale_floor, prior_score_means
+from .model import (CATEGORICAL_FEATURES, MODEL_NUMERIC, NUMERIC_FEATURES, REVIEW_BUDGET,
+                    ROUTE_THRESHOLD, build_pipeline, mostly_normal_accounts, records_to_frame,
+                    save_artifact)
 
 ROOT = Path(__file__).resolve().parents[2]
 SEEDS = (0, 1, 2, 3, 4)
@@ -112,7 +123,7 @@ def per_account_breakdown(y, scores, groups, thr) -> pd.DataFrame:
 # to the frame only so an experiment can measure what including them would do.
 NOISE_COLUMNS = ("noise_a", "noise_b", "noise_c")
 
-CHOSEN = "CHOSEN: logreg, engineered features"
+CHOSEN = "BASE: logreg, engineered session features"
 CHOSEN_HGB = "hist gradient boosting, same features"
 
 
@@ -198,50 +209,138 @@ def results_table(results) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
+def two_tier_cv(X, y, groups, timestamps) -> list[dict]:
+    """Out-of-fold scores per seed: BASE (s0), tier 1 (s1) and tier 2 (s2).
+
+    Same folds as cross_validate. Inside each fold the history scale floor is
+    fitted on the training fold, and tier 2 is fitted on the training fold's
+    mostly-normal accounts only. History features of a validation session use
+    only earlier sessions of its own (validation) account, as in the stream.
+    """
+    runs = []
+    for seed in SEEDS:
+        s0, s1, s2 = (np.zeros(len(y)) for _ in range(3))
+        for tr, va in _cv("group", seed).split(X, y, groups):
+            Xh = add_history_columns(X, groups, timestamps, fit_scale_floor(X.iloc[tr]))
+            normal = tr[mostly_normal_accounts(y[tr], groups[tr])]
+            s0[va] = build_pipeline("logreg").fit(X.iloc[tr], y[tr]).predict_proba(X.iloc[va])[:, 1]
+            s1[va] = build_pipeline("logreg", MODEL_NUMERIC).fit(
+                Xh.iloc[tr], y[tr]).predict_proba(Xh.iloc[va])[:, 1]
+            s2[va] = build_pipeline("logreg", MODEL_NUMERIC).fit(
+                Xh.iloc[normal], y[normal]).predict_proba(Xh.iloc[va])[:, 1]
+        runs.append({"s0": s0, "s1": s1, "s2": s2,
+                     "prior": prior_score_means(s1, groups, timestamps)})
+    return runs
+
+
+def two_tier_thresholds(runs, y) -> dict:
+    """Tier 1: F1-maximising threshold on the seed-averaged out-of-fold score.
+    Tier 2: the score at which the routed pool yields REVIEW_BUDGET of all
+    sessions, per seed, then the median over seeds."""
+    thr1 = operating_point(y, np.mean([r["s1"] for r in runs], axis=0))["threshold"]
+    k = max(1, round(REVIEW_BUDGET * len(y)))
+    thr2 = []
+    for r in runs:
+        pool = (r["s1"] < thr1) & (r["prior"] < ROUTE_THRESHOLD)
+        thr2.append(float(np.sort(r["s2"][pool])[::-1][min(k, pool.sum()) - 1]))
+    return {"tier1": thr1, "tier2": float(np.median(thr2)), "route": ROUTE_THRESHOLD}
+
+
+def evaluate_two_tier(runs, y, groups, thresholds, base_threshold) -> dict:
+    """Per seed, at fixed thresholds: what each system flags and catches.
+    The BASE model is also shown at the SAME number of flagged sessions as the
+    two-tier system, which is the fair comparison (more alerts always catch more)."""
+    isolated = mostly_normal_accounts(y, groups) & (y == 1)
+    persistent = ~mostly_normal_accounts(y, groups) & (y == 1)
+    rows = []
+    for seed, r in zip(SEEDS, runs):
+        t1 = r["s1"] >= thresholds["tier1"]
+        t2 = ~t1 & (r["prior"] < thresholds["route"]) & (r["s2"] >= thresholds["tier2"])
+        flagged = t1 | t2
+        n = int(flagged.sum())
+        same_n = np.zeros(len(y), bool)
+        same_n[np.argsort(-r["s0"])[:n]] = True
+        base = r["s0"] >= base_threshold
+        rows.append({
+            "seed": seed,
+            "pr_auc_base": average_precision_score(y, r["s0"]),
+            "pr_auc_tier1": average_precision_score(y, r["s1"]),
+            "tier1_alerts": int(t1.sum()), "tier2_reviews": int(t2.sum()), "flagged": n,
+            "two_tier_tp": int((flagged & (y == 1)).sum()),
+            "two_tier_isolated": int((flagged & isolated).sum()),
+            "two_tier_persistent": int((flagged & persistent).sum()),
+            "tier2_tp": int((t2 & (y == 1)).sum()),
+            "base_same_n_tp": int((same_n & (y == 1)).sum()),
+            "base_same_n_isolated": int((same_n & isolated).sum()),
+            "base_same_n_persistent": int((same_n & persistent).sum()),
+            "base_alerts": int(base.sum()),
+            "base_isolated": int((base & isolated).sum()),
+            "base_persistent": int((base & persistent).sum()),
+        })
+    df = pd.DataFrame(rows).set_index("seed")
+    return {"per_seed": df, "mean": df.mean(), "isolated_total": int(isolated.sum()),
+            "persistent_total": int(persistent.sum())}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--data", type=Path, default=ROOT / "data" / "sessions_train.csv")
     ap.add_argument("--out", type=Path, default=ROOT / "models" / "model.joblib")
-    ap.add_argument("--model", choices=["logreg", "hgb"], default="logreg")
     ap.add_argument("--report", type=Path, default=ROOT / "reports" / "evaluation.md")
     args = ap.parse_args()
 
     records, y, groups = load_records(args.data)
     X, issues = records_to_frame(records)
+    timestamps = [epoch_seconds(r.get("event_ts")) for r in records]
     n_bad = sum(bool(i) for i in issues)
     print(f"loaded {len(y)} sessions, {y.sum()} positive ({y.mean():.1%}), "
           f"{len(set(groups))} accounts, {n_bad} records with parse issues")
 
+    print("\n1. session-feature experiments (PR-AUC, grouped CV)")
     results = run_experiments(add_raw_columns(X, records, NOISE_COLUMNS), y, groups,
                               build_experiments())
-    chosen_name = CHOSEN if args.model == "logreg" else CHOSEN_HGB
-    chosen = results[chosen_name]
-    op = operating_point(y, chosen["oof"])
-    print(f"chosen: {chosen_name}\noperating point: {json.dumps(op, indent=2)}")
-    accounts = per_account_breakdown(y, chosen["oof"], groups, op["threshold"])
+    base_op = operating_point(y, results[CHOSEN]["oof"])
 
-    final = build_pipeline(args.model).fit(X, y)
+    print("\n2. account history + two-tier decision")
+    runs = two_tier_cv(X, y, groups, timestamps)
+    thresholds = two_tier_thresholds(runs, y)
+    tier1_oof = np.mean([r["s1"] for r in runs], axis=0)
+    tier1_op = operating_point(y, tier1_oof)
+    ev = evaluate_two_tier(runs, y, groups, thresholds, base_op["threshold"])
+    m = ev["mean"]
+    print(f"thresholds: {json.dumps({k: round(v, 4) for k, v in thresholds.items()})}")
+    print(ev["per_seed"].round(3).to_string())
+
+    floor = fit_scale_floor(X)
+    Xh = add_history_columns(X, groups, timestamps, floor)
+    normal = mostly_normal_accounts(y, groups)
+    tier1 = build_pipeline("logreg", MODEL_NUMERIC).fit(Xh, y)
+    tier2 = build_pipeline("logreg", MODEL_NUMERIC).fit(Xh[normal], y[normal])
     metrics = {
-        "model": chosen_name,
+        "model": "two-tier logistic regression with account history",
         "evaluation": f"GroupKFold(k={N_SPLITS}, shuffled) by account_id, seeds {list(SEEDS)}",
-        "pr_auc": chosen["pr_auc"], "roc_auc": chosen["roc_auc"],
-        "base_rate": float(y.mean()), **op,
+        "base_rate": float(y.mean()),
+        "tier1_pr_auc": float(m["pr_auc_tier1"]),
+        "base_pr_auc": float(m["pr_auc_base"]),
+        "tier1_operating_point": tier1_op,
+        "thresholds": thresholds,
+        "review_budget": REVIEW_BUDGET,
+        "two_tier_mean_per_seed": {k: float(v) for k, v in m.items()},
+        "isolated_positives": ev["isolated_total"],
     }
-    save_artifact(args.out, final, op["threshold"], metrics)
+    save_artifact(args.out, tier1, tier2, thresholds, floor, metrics)
     (args.out.with_suffix(".metrics.json")).write_text(json.dumps(metrics, indent=2) + "\n")
     print(f"saved model to {args.out.relative_to(ROOT)}")
 
-    if args.model == "logreg":
-        names = final.named_steps["pre"].get_feature_names_out()
-        coefs = pd.Series(final.named_steps["clf"].coef_[0], index=names)
-        top = coefs.reindex(coefs.abs().sort_values(ascending=False).index).head(15)
-    else:
-        top = None
-    write_report(args.report, results, chosen_name, op, accounts, top, y, groups)
+    names = tier1.named_steps["pre"].get_feature_names_out()
+    coefs = pd.Series(tier1.named_steps["clf"].coef_[0], index=names)
+    top = coefs.reindex(coefs.abs().sort_values(ascending=False).index).head(15)
+    write_report(args.report, results, base_op, tier1_op, thresholds, ev, top, y, groups)
     print(f"wrote {args.report.relative_to(ROOT)}")
 
 
-def write_report(path: Path, results, chosen_name, op, accounts, top, y, groups) -> None:
+def write_report(path: Path, results, base_op, tier1_op, thresholds, ev, top, y, groups) -> None:
+    m, n_iso, n_per = ev["mean"], ev["isolated_total"], ev["persistent_total"]
     lines = [
         "# Model evaluation",
         "",
@@ -253,59 +352,73 @@ def write_report(path: Path, results, chosen_name, op, accounts, top, y, groups)
         f"repeated with seeds {list(SEEDS)}. Rows marked RANDOM split ignore accounts "
         "and are shown only to measure how optimistic that would be.",
         f"- PR-AUC of a random scorer = base rate = {y.mean():.3f}",
+        f"- Positives: {n_per} in mostly-suspicious accounts (>50% of their sessions), "
+        f"{n_iso} isolated ones inside otherwise normal accounts.",
         "",
-        "## Experiments",
+        "## 1. Session features",
         "",
-        "Δ is the PR-AUC difference from the chosen model computed seed by seed",
-        "(same fold assignment), then averaged. A change that is worse in only",
-        "some seeds, or whose Δ is within its ± range, is noise rather than evidence.",
+        "Every feature decision, against the BASE model (session features only).",
+        "Δ is the PR-AUC difference computed seed by seed (same fold assignment),",
+        "then averaged. A change that is worse in only some seeds, or whose Δ is",
+        "within its ± range, is noise rather than evidence.",
         "",
-        "| experiment | PR-AUC (mean ± std over seeds) | Δ vs chosen | worse in seeds "
+        "| experiment | PR-AUC (mean ± std over seeds) | Δ vs BASE | worse in seeds "
         "| ROC-AUC | worst / best fold PR-AUC |",
         "|---|---|---|---|---|---|",
     ]
     for row in results_table(results).itertuples(index=False):
         lines.append(f"| {row.experiment} | {row.pr_auc} | {row.delta_vs_chosen} | "
                      f"{row.seeds_worse} | {row.roc_auc} | {row.fold_pr_auc_min_max} |")
+    ps = ev["per_seed"]
+    d = ps.pr_auc_tier1 - ps.pr_auc_base
     lines += [
         "",
-        f"## Chosen model: {chosen_name}",
+        f"BASE operating point (F1-maximising): threshold {base_op['threshold']:.3f}, "
+        f"precision {base_op['precision']:.3f}, recall {base_op['recall']:.3f}.",
         "",
-        "Operating point (F1-maximising threshold on out-of-fold scores):",
+        "## 2. Deployed model: account history + two tiers",
         "",
-        f"- threshold: {op['threshold']:.3f}",
-        f"- precision {op['precision']:.3f}, recall {op['recall']:.3f}, "
-        f"F1 {op['f1']:.3f}, alerting on {op['alert_rate']:.1%} of sessions",
-        f"- reviewing the top 5% riskiest sessions catches {op['recall_at_top5pct']:.1%} "
-        f"of positives at {op['precision_at_top5pct']:.1%} precision",
+        "Tier 1 adds account-history features (deviation from the account's own",
+        "earlier sessions, the account's running means, velocity). Tier 2 is a",
+        "specialist trained on mostly-normal accounts only; it looks at sessions",
+        f"tier 1 did not alert on, in accounts whose earlier sessions scored below "
+        f"{thresholds['route']} on average, and sends about {REVIEW_BUDGET:.0%} of all "
+        "sessions to review.",
         "",
-        "### Where the positives are, and which ones the model catches",
+        f"- Tier 1 PR-AUC {m['pr_auc_tier1']:.3f} vs BASE {m['pr_auc_base']:.3f} "
+        f"(Δ {d.mean():+.3f}, worse in {(d < 0).sum()}/{len(d)} seeds)",
+        f"- Tier 1 threshold {thresholds['tier1']:.3f} (F1-maximising: precision "
+        f"{tier1_op['precision']:.3f}, recall {tier1_op['recall']:.3f}); "
+        f"tier 2 threshold {thresholds['tier2']:.3f}",
         "",
-        "Out-of-fold, at the threshold above. Accounts where most sessions are",
-        "suspicious hold almost all positives; the rest are isolated positives",
-        "inside otherwise normal accounts.",
+        "Mean over seeds, thresholds fixed as above. \"BASE, same count\" is the BASE",
+        "model flagging exactly as many sessions as the two-tier system, so the",
+        "comparison is not won by simply raising more alerts.",
         "",
-        "```\n" + _account_summary(accounts) + "\n```",
+        "| | flagged | caught | precision | isolated caught | persistent caught |",
+        "|---|---|---|---|---|---|",
+        f"| BASE at its threshold | {m['base_alerts']:.0f} | — | — | "
+        f"{m['base_isolated']:.1f} / {n_iso} | {m['base_persistent']:.0f} / {n_per} |",
+        f"| BASE, same count | {m['flagged']:.0f} | {m['base_same_n_tp']:.0f} | "
+        f"{m['base_same_n_tp'] / m['flagged']:.3f} | {m['base_same_n_isolated']:.1f} / {n_iso} | "
+        f"{m['base_same_n_persistent']:.0f} / {n_per} |",
+        f"| **two-tier** ({m['tier1_alerts']:.0f} alerts + {m['tier2_reviews']:.0f} reviews) | "
+        f"{m['flagged']:.0f} | {m['two_tier_tp']:.0f} | {m['two_tier_tp'] / m['flagged']:.3f} | "
+        f"**{m['two_tier_isolated']:.1f} / {n_iso}** | {m['two_tier_persistent']:.0f} / {n_per} |",
         "",
-        "Accounts with the most positives:",
+        "Per seed:",
         "",
-        "```\n" + accounts.head(8).to_string() + "\n```",
+        "```",
+        ps[["tier1_alerts", "tier2_reviews", "flagged", "two_tier_isolated",
+            "base_same_n_isolated", "two_tier_tp", "base_same_n_tp", "tier2_tp"]].to_string(),
+        "```",
+        "",
+        "### Largest tier-1 coefficients (standardised features)",
+        "",
+        "```", top.round(3).to_string(), "```",
     ]
-    if top is not None:
-        lines += ["", "### Largest logistic-regression coefficients (standardised features)", "",
-                  "```", top.round(3).to_string(), "```"]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + "\n")
-
-
-def _account_summary(accounts: pd.DataFrame) -> str:
-    kind = np.where(accounts.positives / accounts.sessions > 0.5,
-                    "mostly-suspicious accounts", "isolated positives")
-    s = accounts.groupby(kind).agg(accounts=("sessions", "size"),
-                                   positives=("positives", "sum"),
-                                   caught=("caught", "sum"))
-    s["recall"] = (s.caught / s.positives).round(3)
-    return s.to_string()
 
 
 if __name__ == "__main__":
