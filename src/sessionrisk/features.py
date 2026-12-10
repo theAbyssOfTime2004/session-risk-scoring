@@ -94,6 +94,19 @@ def to_float(value) -> float:
 
 # --- Per-column feature extractors ------------------------------------------
 
+def parse_timestamp(raw_ts) -> datetime | None:
+    """ISO-8601 string -> timezone-aware UTC datetime, or None if unusable."""
+    if _is_blank(raw_ts):
+        return None
+    try:
+        ts = datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc)
+
+
 def timestamp_features(raw_ts, out: Features) -> None:
     """UTC hour as a cyclic pair, a night flag and day of week.
 
@@ -102,15 +115,7 @@ def timestamp_features(raw_ts, out: Features) -> None:
     sin/cos so that 23h and 0h are neighbours for a linear model. model.py
     nevertheless leaves the hour features out; see EXCLUDED_FROM_MODEL there.
     """
-    ts = None
-    if not _is_blank(raw_ts):
-        try:
-            ts = datetime.fromisoformat(str(raw_ts).strip().replace("Z", "+00:00"))
-            if ts.tzinfo is None:
-                ts = ts.replace(tzinfo=timezone.utc)
-            ts = ts.astimezone(timezone.utc)
-        except ValueError:
-            ts = None
+    ts = parse_timestamp(raw_ts)
     if ts is None:
         out.issues.append("bad_event_ts")
         for name in ("ts_hour_sin", "ts_hour_cos", "ts_is_night",
